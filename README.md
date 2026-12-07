@@ -8,9 +8,19 @@ OpenType フォントの縦字形（GSUB テーブルの `vert` / `vrt2` 機能�
 
 このコマンドは元のフォントのコピーを作り、縦字形がある文字について `cmap` が指す字形を縦字形へ差し替えます。元の符号位置のまま縦字形が出るので、表示する文字列は書き換えずに済みます。
 
+![図解: Safari では読点が左下のまま、本来は右上](images/fig_broken.png)
+
+![Chrome での正しい表示（縦字形が適用されている）](images/fig_correct.png)
+
 あわせて、行メトリクスが文字の間隔を広げるフォントでは、行メトリクスも直します。`hhea` の (ascent − descent) が unitsPerEm と異なり、OS/2 の typo 値の合計が unitsPerEm と一致する場合に限り、`hhea` の ascent / descent と OS/2 の usWinAscent / usWinDescent を typo 値に書き換えます。
 
 変換の範囲は `cmap` と、必要な場合だけ行メトリクスに限ります。フォント全体を再保存はせず、作り直した `cmap` テーブルのバイト列だけを元のファイルへ移植するので、字形データなどほかのテーブルは元のバイト列のままです。
+
+![cmap だけを差し替える考え方](images/fig_splice_diagram.png)
+
+焼き込みフォントを縦書き要素に割り当てると、WebKit でも Chrome と同じ表示になります。
+
+![対処後の表示（焼き込みフォントの割り当て）](images/fig_fixed.png)
 
 差し替えには例外があります。縦書きで表示エンジンが字形を90度回転させる決まりの文字（Unicode の縦書き方向クラスが R / Tr のもの。長音などが該当します）は差し替えません。縦字形を焼き込むと回転で横に戻ってしまうため、元の字形のままエンジンの回転に任せます。判定には UAX #50（Unicode 18.0.0）の範囲表を使います。
 
@@ -42,6 +52,12 @@ Python のライブラリとして使う場合は、`tategaki_font_converter.wor
 ## 背景
 
 漫画編集ツール comicllm の editor で、Safari（WebKit）の SVG 縦書き表示を直すために作った変換です。症状と原因、表示側の対処は technote にまとめています。
+
+同じデモページを Mac Safari と Chrome で開いた実機キャプチャです。Safari では SVG の縦書きで読点が列の軸からずれ、源ノ角ゴシックでは文字間隔が広がります。
+
+![Mac Safari での表示（SVG の縦書きが崩れる）](images/demo_safari.png)
+
+![Chrome での表示（同じページが正しく描ける）](images/demo_chrome.png)
 
 - technote/001「Safari（WebKit）の SVG 縦書きでフォントと縦字形が効かない問題と対処」（comicllm リポジトリ内）
 
