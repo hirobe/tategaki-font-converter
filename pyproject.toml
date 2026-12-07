@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tategaki-font-converter"
+version = "0.1.0"
+description = "縦字形（OpenType vert/vrt2）を元の符号位置へ焼き込んだ、縦書き専用の派生フォントを作るコマンド"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "fonttools>=4",
+]
+
+[project.scripts]
+tategaki-font-converter = "tategaki_font_converter.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["tategaki_font_converter*"]

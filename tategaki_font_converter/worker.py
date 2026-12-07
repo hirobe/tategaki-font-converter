@@ -1,0 +1,1230 @@
+"""fontTools で vert/vrt2 から焼き込み派生フォントを作る（issue #2188 / #2338）。
+
+縦字形を元の符号位置の cmap に焼き込む。FE / PUA への追加はしない。
+cmap 表のバイト列を元フォントへ移植する（全体の再保存はしない）。
+条件を満たすときだけ hhea / OS/2 の行メトリクスを typo 値へ直す。
+``tategaki_font_converter.cli``（コマンド ``tategaki-font-converter``）から利用する。
+元は comicllm の ``editor/vert_font_worker.py``。
+"""
+from __future__ import annotations
+
+import bisect
+import logging
+import struct
+from pathlib import Path
+
+_log = logging.getLogger(__name__)
+
+# UAX #50 Vertical_Orientation (Unicode 18.0.0).
+# Source: VerticalOrientation-18.0.0.txt
+# https://www.unicode.org/Public/18.0.0/ucd/VerticalOrientation.txt
+_VO_CLASS_RANGES: tuple[tuple[int, int, str], ...] = (
+    (0x0, 0xA6, "R"),
+    (0xA7, 0xA7, "U"),
+    (0xA8, 0xA8, "R"),
+    (0xA9, 0xA9, "U"),
+    (0xAA, 0xAD, "R"),
+    (0xAE, 0xAE, "U"),
+    (0xAF, 0xB0, "R"),
+    (0xB1, 0xB1, "U"),
+    (0xB2, 0xBB, "R"),
+    (0xBC, 0xBE, "U"),
+    (0xBF, 0xD6, "R"),
+    (0xD7, 0xD7, "U"),
+    (0xD8, 0xF6, "R"),
+    (0xF7, 0xF7, "U"),
+    (0xF8, 0x2E9, "R"),
+    (0x2EA, 0x2EB, "U"),
+    (0x2EC, 0x377, "R"),
+    (0x37A, 0x37F, "R"),
+    (0x384, 0x38A, "R"),
+    (0x38C, 0x38C, "R"),
+    (0x38E, 0x3A1, "R"),
+    (0x3A3, 0x52F, "R"),
+    (0x531, 0x556, "R"),
+    (0x558, 0x58F, "R"),
+    (0x591, 0x5C9, "R"),
+    (0x5D0, 0x5EA, "R"),
+    (0x5EF, 0x5F4, "R"),
+    (0x600, 0x70D, "R"),
+    (0x70F, 0x74A, "R"),
+    (0x74D, 0x7B1, "R"),
+    (0x7C0, 0x7FA, "R"),
+    (0x7FD, 0x82D, "R"),
+    (0x830, 0x83E, "R"),
+    (0x840, 0x85B, "R"),
+    (0x85E, 0x85E, "R"),
+    (0x860, 0x86A, "R"),
+    (0x870, 0x891, "R"),
+    (0x897, 0x983, "R"),
+    (0x985, 0x98C, "R"),
+    (0x98F, 0x990, "R"),
+    (0x993, 0x9A8, "R"),
+    (0x9AA, 0x9B0, "R"),
+    (0x9B2, 0x9B2, "R"),
+    (0x9B6, 0x9B9, "R"),
+    (0x9BC, 0x9C4, "R"),
+    (0x9C7, 0x9C8, "R"),
+    (0x9CB, 0x9CE, "R"),
+    (0x9D7, 0x9D7, "R"),
+    (0x9DC, 0x9DD, "R"),
+    (0x9DF, 0x9E3, "R"),
+    (0x9E6, 0x9FE, "R"),
+    (0xA01, 0xA03, "R"),
+    (0xA05, 0xA0A, "R"),
+    (0xA0F, 0xA10, "R"),
+    (0xA13, 0xA28, "R"),
+    (0xA2A, 0xA30, "R"),
+    (0xA32, 0xA33, "R"),
+    (0xA35, 0xA36, "R"),
+    (0xA38, 0xA39, "R"),
+    (0xA3C, 0xA3C, "R"),
+    (0xA3E, 0xA42, "R"),
+    (0xA47, 0xA48, "R"),
+    (0xA4B, 0xA4D, "R"),
+    (0xA51, 0xA51, "R"),
+    (0xA59, 0xA5C, "R"),
+    (0xA5E, 0xA5E, "R"),
+    (0xA66, 0xA76, "R"),
+    (0xA81, 0xA83, "R"),
+    (0xA85, 0xA8D, "R"),
+    (0xA8F, 0xA91, "R"),
+    (0xA93, 0xAA8, "R"),
+    (0xAAA, 0xAB0, "R"),
+    (0xAB2, 0xAB3, "R"),
+    (0xAB5, 0xAB9, "R"),
+    (0xABC, 0xAC5, "R"),
+    (0xAC7, 0xAC9, "R"),
+    (0xACB, 0xACD, "R"),
+    (0xAD0, 0xAD0, "R"),
+    (0xAE0, 0xAE3, "R"),
+    (0xAE6, 0xAF1, "R"),
+    (0xAF9, 0xAFF, "R"),
+    (0xB01, 0xB03, "R"),
+    (0xB05, 0xB0C, "R"),
+    (0xB0F, 0xB10, "R"),
+    (0xB13, 0xB28, "R"),
+    (0xB2A, 0xB30, "R"),
+    (0xB32, 0xB33, "R"),
+    (0xB35, 0xB39, "R"),
+    (0xB3C, 0xB44, "R"),
+    (0xB47, 0xB48, "R"),
+    (0xB4B, 0xB4D, "R"),
+    (0xB53, 0xB57, "R"),
+    (0xB5C, 0xB5D, "R"),
+    (0xB5F, 0xB63, "R"),
+    (0xB66, 0xB77, "R"),
+    (0xB82, 0xB83, "R"),
+    (0xB85, 0xB8A, "R"),
+    (0xB8E, 0xB90, "R"),
+    (0xB92, 0xB95, "R"),
+    (0xB99, 0xB9A, "R"),
+    (0xB9C, 0xB9C, "R"),
+    (0xB9E, 0xB9F, "R"),
+    (0xBA3, 0xBA4, "R"),
+    (0xBA8, 0xBAA, "R"),
+    (0xBAE, 0xBB9, "R"),
+    (0xBBE, 0xBC2, "R"),
+    (0xBC6, 0xBC8, "R"),
+    (0xBCA, 0xBCD, "R"),
+    (0xBD0, 0xBD0, "R"),
+    (0xBD7, 0xBD7, "R"),
+    (0xBE6, 0xBFA, "R"),
+    (0xC00, 0xC0C, "R"),
+    (0xC0E, 0xC10, "R"),
+    (0xC12, 0xC28, "R"),
+    (0xC2A, 0xC39, "R"),
+    (0xC3C, 0xC44, "R"),
+    (0xC46, 0xC48, "R"),
+    (0xC4A, 0xC4D, "R"),
+    (0xC55, 0xC56, "R"),
+    (0xC58, 0xC5A, "R"),
+    (0xC5C, 0xC5D, "R"),
+    (0xC60, 0xC63, "R"),
+    (0xC66, 0xC6F, "R"),
+    (0xC77, 0xC8C, "R"),
+    (0xC8E, 0xC90, "R"),
+    (0xC92, 0xCA8, "R"),
+    (0xCAA, 0xCB3, "R"),
+    (0xCB5, 0xCB9, "R"),
+    (0xCBC, 0xCC4, "R"),
+    (0xCC6, 0xCC8, "R"),
+    (0xCCA, 0xCCD, "R"),
+    (0xCD5, 0xCD6, "R"),
+    (0xCDC, 0xCDE, "R"),
+    (0xCE0, 0xCE3, "R"),
+    (0xCE6, 0xCEF, "R"),
+    (0xCF1, 0xCF3, "R"),
+    (0xD00, 0xD0C, "R"),
+    (0xD0E, 0xD10, "R"),
+    (0xD12, 0xD44, "R"),
+    (0xD46, 0xD48, "R"),
+    (0xD4A, 0xD4F, "R"),
+    (0xD54, 0xD63, "R"),
+    (0xD66, 0xD7F, "R"),
+    (0xD81, 0xD83, "R"),
+    (0xD85, 0xD96, "R"),
+    (0xD9A, 0xDB1, "R"),
+    (0xDB3, 0xDBB, "R"),
+    (0xDBD, 0xDBD, "R"),
+    (0xDC0, 0xDC6, "R"),
+    (0xDCA, 0xDCA, "R"),
+    (0xDCF, 0xDD4, "R"),
+    (0xDD6, 0xDD6, "R"),
+    (0xDD8, 0xDDF, "R"),
+    (0xDE6, 0xDEF, "R"),
+    (0xDF2, 0xDF4, "R"),
+    (0xE01, 0xE3A, "R"),
+    (0xE3F, 0xE5B, "R"),
+    (0xE81, 0xE82, "R"),
+    (0xE84, 0xE84, "R"),
+    (0xE86, 0xE8A, "R"),
+    (0xE8C, 0xEA3, "R"),
+    (0xEA5, 0xEA5, "R"),
+    (0xEA7, 0xEBD, "R"),
+    (0xEC0, 0xEC4, "R"),
+    (0xEC6, 0xEC6, "R"),
+    (0xEC8, 0xECE, "R"),
+    (0xED0, 0xED9, "R"),
+    (0xEDC, 0xEDF, "R"),
+    (0xF00, 0xF47, "R"),
+    (0xF49, 0xF6C, "R"),
+    (0xF71, 0xF97, "R"),
+    (0xF99, 0xFBC, "R"),
+    (0xFBE, 0xFCC, "R"),
+    (0xFCE, 0xFDA, "R"),
+    (0x1000, 0x10C5, "R"),
+    (0x10C7, 0x10C7, "R"),
+    (0x10CD, 0x10CD, "R"),
+    (0x10D0, 0x10FF, "R"),
+    (0x1100, 0x11FF, "U"),
+    (0x1200, 0x1248, "R"),
+    (0x124A, 0x124D, "R"),
+    (0x1250, 0x1256, "R"),
+    (0x1258, 0x1258, "R"),
+    (0x125A, 0x125D, "R"),
+    (0x1260, 0x1288, "R"),
+    (0x128A, 0x128D, "R"),
+    (0x1290, 0x12B0, "R"),
+    (0x12B2, 0x12B5, "R"),
+    (0x12B8, 0x12BE, "R"),
+    (0x12C0, 0x12C0, "R"),
+    (0x12C2, 0x12C5, "R"),
+    (0x12C8, 0x12D6, "R"),
+    (0x12D8, 0x1310, "R"),
+    (0x1312, 0x1315, "R"),
+    (0x1318, 0x135A, "R"),
+    (0x135D, 0x137C, "R"),
+    (0x1380, 0x1399, "R"),
+    (0x13A0, 0x13F5, "R"),
+    (0x13F8, 0x13FD, "R"),
+    (0x1400, 0x1400, "R"),
+    (0x1401, 0x167F, "U"),
+    (0x1680, 0x169C, "R"),
+    (0x16A0, 0x16F8, "R"),
+    (0x1700, 0x1715, "R"),
+    (0x171F, 0x1736, "R"),
+    (0x1740, 0x1753, "R"),
+    (0x1760, 0x176C, "R"),
+    (0x176E, 0x1770, "R"),
+    (0x1772, 0x1773, "R"),
+    (0x1780, 0x17DD, "R"),
+    (0x17E0, 0x17E9, "R"),
+    (0x17F0, 0x17F9, "R"),
+    (0x1800, 0x1819, "R"),
+    (0x1820, 0x1878, "R"),
+    (0x1880, 0x18AA, "R"),
+    (0x18B0, 0x18FF, "U"),
+    (0x1900, 0x191E, "R"),
+    (0x1920, 0x192B, "R"),
+    (0x1930, 0x193B, "R"),
+    (0x1940, 0x1940, "R"),
+    (0x1944, 0x196D, "R"),
+    (0x1970, 0x1974, "R"),
+    (0x1980, 0x19AB, "R"),
+    (0x19B0, 0x19C9, "R"),
+    (0x19D0, 0x19DA, "R"),
+    (0x19DE, 0x1A1B, "R"),
+    (0x1A1E, 0x1A5E, "R"),
+    (0x1A60, 0x1A7C, "R"),
+    (0x1A7F, 0x1A89, "R"),
+    (0x1A90, 0x1A99, "R"),
+    (0x1AA0, 0x1AAD, "R"),
+    (0x1AB0, 0x1AF0, "R"),
+    (0x1B00, 0x1B4C, "R"),
+    (0x1B4E, 0x1BF3, "R"),
+    (0x1BFC, 0x1C37, "R"),
+    (0x1C3B, 0x1C49, "R"),
+    (0x1C4D, 0x1C8A, "R"),
+    (0x1C90, 0x1CBA, "R"),
+    (0x1CBD, 0x1CC7, "R"),
+    (0x1CD0, 0x1CFA, "R"),
+    (0x1D00, 0x1F15, "R"),
+    (0x1F18, 0x1F1D, "R"),
+    (0x1F20, 0x1F45, "R"),
+    (0x1F48, 0x1F4D, "R"),
+    (0x1F50, 0x1F57, "R"),
+    (0x1F59, 0x1F59, "R"),
+    (0x1F5B, 0x1F5B, "R"),
+    (0x1F5D, 0x1F5D, "R"),
+    (0x1F5F, 0x1F7D, "R"),
+    (0x1F80, 0x1FB4, "R"),
+    (0x1FB6, 0x1FC4, "R"),
+    (0x1FC6, 0x1FD3, "R"),
+    (0x1FD6, 0x1FDB, "R"),
+    (0x1FDD, 0x1FEF, "R"),
+    (0x1FF2, 0x1FF4, "R"),
+    (0x1FF6, 0x1FFE, "R"),
+    (0x2000, 0x2015, "R"),
+    (0x2016, 0x2016, "U"),
+    (0x2017, 0x2017, "R"),
+    (0x2018, 0x2019, "Tr"),
+    (0x201A, 0x201B, "R"),
+    (0x201C, 0x201D, "Tr"),
+    (0x201E, 0x201F, "R"),
+    (0x2020, 0x2021, "U"),
+    (0x2022, 0x202F, "R"),
+    (0x2030, 0x2031, "U"),
+    (0x2032, 0x203A, "R"),
+    (0x203B, 0x203C, "U"),
+    (0x203D, 0x2041, "R"),
+    (0x2042, 0x2042, "U"),
+    (0x2043, 0x2046, "R"),
+    (0x2047, 0x2049, "U"),
+    (0x204A, 0x2050, "R"),
+    (0x2051, 0x2051, "U"),
+    (0x2052, 0x2064, "R"),
+    (0x2065, 0x2065, "U"),
+    (0x2066, 0x2071, "R"),
+    (0x2074, 0x20C4, "R"),
+    (0x20D0, 0x20DC, "R"),
+    (0x20DD, 0x20E0, "U"),
+    (0x20E1, 0x20E1, "R"),
+    (0x20E2, 0x20E4, "U"),
+    (0x20E5, 0x20F0, "R"),
+    (0x2100, 0x2101, "U"),
+    (0x2102, 0x2102, "R"),
+    (0x2103, 0x2109, "U"),
+    (0x210A, 0x210E, "R"),
+    (0x210F, 0x210F, "U"),
+    (0x2110, 0x2112, "R"),
+    (0x2113, 0x2114, "U"),
+    (0x2115, 0x2115, "R"),
+    (0x2116, 0x2117, "U"),
+    (0x2118, 0x211D, "R"),
+    (0x211E, 0x2123, "U"),
+    (0x2124, 0x2124, "R"),
+    (0x2125, 0x2125, "U"),
+    (0x2126, 0x2126, "R"),
+    (0x2127, 0x2127, "U"),
+    (0x2128, 0x2128, "R"),
+    (0x2129, 0x2129, "U"),
+    (0x212A, 0x212D, "R"),
+    (0x212E, 0x212E, "U"),
+    (0x212F, 0x2134, "R"),
+    (0x2135, 0x213F, "U"),
+    (0x2140, 0x2144, "R"),
+    (0x2145, 0x214A, "U"),
+    (0x214B, 0x214B, "R"),
+    (0x214C, 0x214D, "U"),
+    (0x214E, 0x214E, "R"),
+    (0x214F, 0x2189, "U"),
+    (0x218A, 0x218B, "R"),
+    (0x218C, 0x218F, "U"),
+    (0x2190, 0x221D, "R"),
+    (0x221E, 0x221E, "U"),
+    (0x221F, 0x2233, "R"),
+    (0x2234, 0x2235, "U"),
+    (0x2236, 0x22FF, "R"),
+    (0x2300, 0x2307, "U"),
+    (0x2308, 0x230B, "R"),
+    (0x230C, 0x231F, "U"),
+    (0x2320, 0x2323, "R"),
+    (0x2324, 0x2328, "U"),
+    (0x2329, 0x232A, "Tr"),
+    (0x232B, 0x232B, "U"),
+    (0x232C, 0x237C, "R"),
+    (0x237D, 0x239A, "U"),
+    (0x239B, 0x23BD, "R"),
+    (0x23BE, 0x23CD, "U"),
+    (0x23CE, 0x23CE, "R"),
+    (0x23CF, 0x23CF, "U"),
+    (0x23D0, 0x23D0, "R"),
+    (0x23D1, 0x23DB, "U"),
+    (0x23DC, 0x23E1, "R"),
+    (0x23E2, 0x2422, "U"),
+    (0x2423, 0x2423, "R"),
+    (0x2424, 0x24FF, "U"),
+    (0x2500, 0x259F, "R"),
+    (0x25A0, 0x2619, "U"),
+    (0x261A, 0x261F, "R"),
+    (0x2620, 0x2767, "U"),
+    (0x2768, 0x2775, "R"),
+    (0x2776, 0x2793, "U"),
+    (0x2794, 0x2B11, "R"),
+    (0x2B12, 0x2B2F, "U"),
+    (0x2B30, 0x2B4F, "R"),
+    (0x2B50, 0x2B59, "U"),
+    (0x2B5A, 0x2B73, "R"),
+    (0x2B76, 0x2B96, "R"),
+    (0x2B97, 0x2B97, "U"),
+    (0x2B98, 0x2BB7, "R"),
+    (0x2BB8, 0x2BD1, "U"),
+    (0x2BD2, 0x2BD2, "R"),
+    (0x2BD3, 0x2BEB, "U"),
+    (0x2BEC, 0x2BEF, "R"),
+    (0x2BF0, 0x2BFF, "U"),
+    (0x2C00, 0x2CF3, "R"),
+    (0x2CF9, 0x2D25, "R"),
+    (0x2D27, 0x2D27, "R"),
+    (0x2D2D, 0x2D2D, "R"),
+    (0x2D30, 0x2D67, "R"),
+    (0x2D6F, 0x2D70, "R"),
+    (0x2D7F, 0x2D96, "R"),
+    (0x2DA0, 0x2DA6, "R"),
+    (0x2DA8, 0x2DAE, "R"),
+    (0x2DB0, 0x2DB6, "R"),
+    (0x2DB8, 0x2DBE, "R"),
+    (0x2DC0, 0x2DC6, "R"),
+    (0x2DC8, 0x2DCE, "R"),
+    (0x2DD0, 0x2DD6, "R"),
+    (0x2DD8, 0x2DDE, "R"),
+    (0x2DE0, 0x2E4F, "R"),
+    (0x2E50, 0x2E51, "U"),
+    (0x2E52, 0x2E5D, "R"),
+    (0x2E60, 0x2E63, "R"),
+    (0x2E80, 0x3000, "U"),
+    (0x3001, 0x3002, "Tu"),
+    (0x3003, 0x3007, "U"),
+    (0x3008, 0x3011, "Tr"),
+    (0x3012, 0x3013, "U"),
+    (0x3014, 0x301F, "Tr"),
+    (0x3020, 0x302F, "U"),
+    (0x3030, 0x3030, "Tr"),
+    (0x3031, 0x3040, "U"),
+    (0x3041, 0x3041, "Tu"),
+    (0x3042, 0x3042, "U"),
+    (0x3043, 0x3043, "Tu"),
+    (0x3044, 0x3044, "U"),
+    (0x3045, 0x3045, "Tu"),
+    (0x3046, 0x3046, "U"),
+    (0x3047, 0x3047, "Tu"),
+    (0x3048, 0x3048, "U"),
+    (0x3049, 0x3049, "Tu"),
+    (0x304A, 0x3062, "U"),
+    (0x3063, 0x3063, "Tu"),
+    (0x3064, 0x3082, "U"),
+    (0x3083, 0x3083, "Tu"),
+    (0x3084, 0x3084, "U"),
+    (0x3085, 0x3085, "Tu"),
+    (0x3086, 0x3086, "U"),
+    (0x3087, 0x3087, "Tu"),
+    (0x3088, 0x308D, "U"),
+    (0x308E, 0x308E, "Tu"),
+    (0x308F, 0x3094, "U"),
+    (0x3095, 0x3096, "Tu"),
+    (0x3097, 0x309A, "U"),
+    (0x309B, 0x309C, "Tu"),
+    (0x309D, 0x309F, "U"),
+    (0x30A0, 0x30A0, "Tr"),
+    (0x30A1, 0x30A1, "Tu"),
+    (0x30A2, 0x30A2, "U"),
+    (0x30A3, 0x30A3, "Tu"),
+    (0x30A4, 0x30A4, "U"),
+    (0x30A5, 0x30A5, "Tu"),
+    (0x30A6, 0x30A6, "U"),
+    (0x30A7, 0x30A7, "Tu"),
+    (0x30A8, 0x30A8, "U"),
+    (0x30A9, 0x30A9, "Tu"),
+    (0x30AA, 0x30C2, "U"),
+    (0x30C3, 0x30C3, "Tu"),
+    (0x30C4, 0x30E2, "U"),
+    (0x30E3, 0x30E3, "Tu"),
+    (0x30E4, 0x30E4, "U"),
+    (0x30E5, 0x30E5, "Tu"),
+    (0x30E6, 0x30E6, "U"),
+    (0x30E7, 0x30E7, "Tu"),
+    (0x30E8, 0x30ED, "U"),
+    (0x30EE, 0x30EE, "Tu"),
+    (0x30EF, 0x30F4, "U"),
+    (0x30F5, 0x30F6, "Tu"),
+    (0x30F7, 0x30FB, "U"),
+    (0x30FC, 0x30FC, "Tr"),
+    (0x30FD, 0x3126, "U"),
+    (0x3127, 0x3127, "Tu"),
+    (0x3128, 0x31B3, "U"),
+    (0x31B4, 0x31B7, "Tu"),
+    (0x31B8, 0x31BA, "U"),
+    (0x31BB, 0x31BB, "Tu"),
+    (0x31BC, 0x31EF, "U"),
+    (0x31F0, 0x31FF, "Tu"),
+    (0x3200, 0x32FE, "U"),
+    (0x32FF, 0x3357, "Tu"),
+    (0x3358, 0x337A, "U"),
+    (0x337B, 0x337F, "Tu"),
+    (0x3380, 0xA4CF, "U"),
+    (0xA4D0, 0xA62B, "R"),
+    (0xA640, 0xA6F7, "R"),
+    (0xA700, 0xA7DD, "R"),
+    (0xA7E2, 0xA7E2, "R"),
+    (0xA7F1, 0xA82C, "R"),
+    (0xA830, 0xA839, "R"),
+    (0xA840, 0xA877, "R"),
+    (0xA880, 0xA8C5, "R"),
+    (0xA8CE, 0xA8D9, "R"),
+    (0xA8E0, 0xA953, "R"),
+    (0xA95F, 0xA95F, "R"),
+    (0xA960, 0xA97F, "U"),
+    (0xA980, 0xA9CD, "R"),
+    (0xA9CF, 0xA9D9, "R"),
+    (0xA9DE, 0xA9FE, "R"),
+    (0xAA00, 0xAA36, "R"),
+    (0xAA40, 0xAA4D, "R"),
+    (0xAA50, 0xAA59, "R"),
+    (0xAA5C, 0xAAC2, "R"),
+    (0xAADB, 0xAAF6, "R"),
+    (0xAB01, 0xAB06, "R"),
+    (0xAB09, 0xAB0E, "R"),
+    (0xAB11, 0xAB16, "R"),
+    (0xAB20, 0xAB26, "R"),
+    (0xAB28, 0xAB2E, "R"),
+    (0xAB30, 0xAB6D, "R"),
+    (0xAB70, 0xABED, "R"),
+    (0xABF0, 0xABF9, "R"),
+    (0xAC00, 0xD7FF, "U"),
+    (0xD800, 0xDFFF, "R"),
+    (0xE000, 0xFAFF, "U"),
+    (0xFB00, 0xFB06, "R"),
+    (0xFB13, 0xFB17, "R"),
+    (0xFB1D, 0xFB36, "R"),
+    (0xFB38, 0xFB3C, "R"),
+    (0xFB3E, 0xFB3E, "R"),
+    (0xFB40, 0xFB41, "R"),
+    (0xFB43, 0xFB44, "R"),
+    (0xFB46, 0xFDCF, "R"),
+    (0xFDF0, 0xFE0F, "R"),
+    (0xFE10, 0xFE1F, "U"),
+    (0xFE20, 0xFE2F, "R"),
+    (0xFE30, 0xFE48, "U"),
+    (0xFE49, 0xFE4F, "R"),
+    (0xFE50, 0xFE52, "Tu"),
+    (0xFE53, 0xFE57, "U"),
+    (0xFE58, 0xFE58, "R"),
+    (0xFE59, 0xFE5E, "Tr"),
+    (0xFE5F, 0xFE62, "U"),
+    (0xFE63, 0xFE66, "R"),
+    (0xFE67, 0xFE6F, "U"),
+    (0xFE70, 0xFE74, "R"),
+    (0xFE76, 0xFEFC, "R"),
+    (0xFEFF, 0xFEFF, "R"),
+    (0xFF01, 0xFF01, "Tu"),
+    (0xFF02, 0xFF07, "U"),
+    (0xFF08, 0xFF09, "Tr"),
+    (0xFF0A, 0xFF0B, "U"),
+    (0xFF0C, 0xFF0C, "Tu"),
+    (0xFF0D, 0xFF0D, "R"),
+    (0xFF0E, 0xFF0E, "Tu"),
+    (0xFF0F, 0xFF19, "U"),
+    (0xFF1A, 0xFF1B, "Tr"),
+    (0xFF1C, 0xFF1E, "R"),
+    (0xFF1F, 0xFF1F, "Tu"),
+    (0xFF20, 0xFF3A, "U"),
+    (0xFF3B, 0xFF3B, "Tr"),
+    (0xFF3C, 0xFF3C, "U"),
+    (0xFF3D, 0xFF3D, "Tr"),
+    (0xFF3E, 0xFF3E, "U"),
+    (0xFF3F, 0xFF3F, "Tr"),
+    (0xFF40, 0xFF5A, "U"),
+    (0xFF5B, 0xFF60, "Tr"),
+    (0xFF61, 0xFFBE, "R"),
+    (0xFFC2, 0xFFC7, "R"),
+    (0xFFCA, 0xFFCF, "R"),
+    (0xFFD2, 0xFFD7, "R"),
+    (0xFFDA, 0xFFDC, "R"),
+    (0xFFE0, 0xFFE2, "U"),
+    (0xFFE3, 0xFFE3, "Tr"),
+    (0xFFE4, 0xFFE7, "U"),
+    (0xFFE8, 0xFFEE, "R"),
+    (0xFFF0, 0xFFF8, "U"),
+    (0xFFF9, 0xFFFB, "R"),
+    (0xFFFC, 0xFFFD, "U"),
+    (0x10000, 0x1000B, "R"),
+    (0x1000D, 0x10026, "R"),
+    (0x10028, 0x1003A, "R"),
+    (0x1003C, 0x1003D, "R"),
+    (0x1003F, 0x1004D, "R"),
+    (0x10050, 0x1005D, "R"),
+    (0x10080, 0x100FA, "R"),
+    (0x10100, 0x10102, "R"),
+    (0x10107, 0x10133, "R"),
+    (0x10137, 0x1018E, "R"),
+    (0x10190, 0x1019C, "R"),
+    (0x101A0, 0x101A0, "R"),
+    (0x101D0, 0x101FD, "R"),
+    (0x10280, 0x1029C, "R"),
+    (0x102A0, 0x102D0, "R"),
+    (0x102E0, 0x102FB, "R"),
+    (0x10300, 0x10323, "R"),
+    (0x1032D, 0x1034A, "R"),
+    (0x10350, 0x1037A, "R"),
+    (0x10380, 0x1039D, "R"),
+    (0x1039F, 0x103C3, "R"),
+    (0x103C8, 0x103D5, "R"),
+    (0x10400, 0x1049D, "R"),
+    (0x104A0, 0x104A9, "R"),
+    (0x104B0, 0x104D3, "R"),
+    (0x104D8, 0x104FB, "R"),
+    (0x10500, 0x10527, "R"),
+    (0x10530, 0x10563, "R"),
+    (0x1056F, 0x1057A, "R"),
+    (0x1057C, 0x1058A, "R"),
+    (0x1058C, 0x10592, "R"),
+    (0x10594, 0x10595, "R"),
+    (0x10597, 0x105A1, "R"),
+    (0x105A3, 0x105B1, "R"),
+    (0x105B3, 0x105B9, "R"),
+    (0x105BB, 0x105BC, "R"),
+    (0x105C0, 0x105F3, "R"),
+    (0x10600, 0x10736, "R"),
+    (0x10740, 0x10755, "R"),
+    (0x10760, 0x10767, "R"),
+    (0x10780, 0x10785, "R"),
+    (0x10787, 0x107B0, "R"),
+    (0x107B2, 0x107BF, "R"),
+    (0x10800, 0x10805, "R"),
+    (0x10808, 0x10808, "R"),
+    (0x1080A, 0x10835, "R"),
+    (0x10837, 0x10838, "R"),
+    (0x1083C, 0x1083C, "R"),
+    (0x1083F, 0x10855, "R"),
+    (0x10857, 0x1089E, "R"),
+    (0x108A7, 0x108AF, "R"),
+    (0x108E0, 0x108F2, "R"),
+    (0x108F4, 0x108F5, "R"),
+    (0x108FB, 0x1091B, "R"),
+    (0x1091F, 0x10939, "R"),
+    (0x1093F, 0x10959, "R"),
+    (0x10980, 0x1099F, "U"),
+    (0x109A0, 0x109B7, "R"),
+    (0x109BC, 0x109CF, "R"),
+    (0x109D2, 0x10A03, "R"),
+    (0x10A05, 0x10A06, "R"),
+    (0x10A0C, 0x10A13, "R"),
+    (0x10A15, 0x10A17, "R"),
+    (0x10A19, 0x10A35, "R"),
+    (0x10A38, 0x10A3A, "R"),
+    (0x10A3F, 0x10A48, "R"),
+    (0x10A50, 0x10A58, "R"),
+    (0x10A60, 0x10A9F, "R"),
+    (0x10AC0, 0x10AE6, "R"),
+    (0x10AEB, 0x10AF6, "R"),
+    (0x10B00, 0x10B35, "R"),
+    (0x10B39, 0x10B55, "R"),
+    (0x10B58, 0x10B72, "R"),
+    (0x10B78, 0x10B91, "R"),
+    (0x10B99, 0x10B9C, "R"),
+    (0x10BA9, 0x10BAF, "R"),
+    (0x10C00, 0x10C48, "R"),
+    (0x10C80, 0x10CB2, "R"),
+    (0x10CC0, 0x10CF2, "R"),
+    (0x10CFA, 0x10D27, "R"),
+    (0x10D30, 0x10D39, "R"),
+    (0x10D40, 0x10D65, "R"),
+    (0x10D69, 0x10D85, "R"),
+    (0x10D8E, 0x10D8F, "R"),
+    (0x10E60, 0x10E7E, "R"),
+    (0x10E80, 0x10EA9, "R"),
+    (0x10EAB, 0x10EAD, "R"),
+    (0x10EB0, 0x10EB1, "R"),
+    (0x10EC2, 0x10EC7, "R"),
+    (0x10EC9, 0x10EEE, "R"),
+    (0x10EF0, 0x10F27, "R"),
+    (0x10F30, 0x10F59, "R"),
+    (0x10F70, 0x10F89, "R"),
+    (0x10FB0, 0x10FCB, "R"),
+    (0x10FE0, 0x10FF6, "R"),
+    (0x11000, 0x1104D, "R"),
+    (0x11052, 0x11075, "R"),
+    (0x1107F, 0x110C2, "R"),
+    (0x110CD, 0x110CD, "R"),
+    (0x110D0, 0x110E8, "R"),
+    (0x110F0, 0x110F9, "R"),
+    (0x11100, 0x11134, "R"),
+    (0x11136, 0x11147, "R"),
+    (0x11150, 0x11176, "R"),
+    (0x11180, 0x111DF, "R"),
+    (0x111E1, 0x111F4, "R"),
+    (0x11200, 0x11211, "R"),
+    (0x11213, 0x11241, "R"),
+    (0x11280, 0x11286, "R"),
+    (0x11288, 0x11288, "R"),
+    (0x1128A, 0x1128D, "R"),
+    (0x1128F, 0x1129D, "R"),
+    (0x1129F, 0x112A9, "R"),
+    (0x112B0, 0x112EA, "R"),
+    (0x112F0, 0x112F9, "R"),
+    (0x11300, 0x11303, "R"),
+    (0x11305, 0x1130C, "R"),
+    (0x1130F, 0x11310, "R"),
+    (0x11313, 0x11328, "R"),
+    (0x1132A, 0x11330, "R"),
+    (0x11332, 0x11333, "R"),
+    (0x11335, 0x11339, "R"),
+    (0x1133B, 0x11344, "R"),
+    (0x11347, 0x11348, "R"),
+    (0x1134B, 0x1134D, "R"),
+    (0x11350, 0x11350, "R"),
+    (0x11357, 0x11357, "R"),
+    (0x1135D, 0x11363, "R"),
+    (0x11366, 0x1136C, "R"),
+    (0x11370, 0x11374, "R"),
+    (0x11380, 0x11389, "R"),
+    (0x1138B, 0x1138B, "R"),
+    (0x1138E, 0x1138E, "R"),
+    (0x11390, 0x113B5, "R"),
+    (0x113B7, 0x113C0, "R"),
+    (0x113C2, 0x113C2, "R"),
+    (0x113C5, 0x113C5, "R"),
+    (0x113C7, 0x113CA, "R"),
+    (0x113CC, 0x113D5, "R"),
+    (0x113D7, 0x113D8, "R"),
+    (0x113E1, 0x113E2, "R"),
+    (0x11400, 0x1145B, "R"),
+    (0x1145D, 0x11461, "R"),
+    (0x11480, 0x114C7, "R"),
+    (0x114D0, 0x114D9, "R"),
+    (0x11580, 0x115FF, "U"),
+    (0x11600, 0x11644, "R"),
+    (0x11650, 0x11659, "R"),
+    (0x11660, 0x1166C, "R"),
+    (0x11680, 0x116B9, "R"),
+    (0x116C0, 0x116C9, "R"),
+    (0x116D0, 0x116E3, "R"),
+    (0x11700, 0x1171A, "R"),
+    (0x1171D, 0x1172B, "R"),
+    (0x11730, 0x11746, "R"),
+    (0x11800, 0x1183B, "R"),
+    (0x118A0, 0x118F2, "R"),
+    (0x118FF, 0x11906, "R"),
+    (0x11909, 0x11909, "R"),
+    (0x1190C, 0x11913, "R"),
+    (0x11915, 0x11916, "R"),
+    (0x11918, 0x11935, "R"),
+    (0x11937, 0x11938, "R"),
+    (0x1193B, 0x11946, "R"),
+    (0x11950, 0x11959, "R"),
+    (0x119A0, 0x119A7, "R"),
+    (0x119AA, 0x119D7, "R"),
+    (0x119DA, 0x119E4, "R"),
+    (0x11A00, 0x11ABF, "U"),
+    (0x11AC0, 0x11AF8, "R"),
+    (0x11B00, 0x11B0A, "R"),
+    (0x11B60, 0x11B67, "R"),
+    (0x11BC0, 0x11BE1, "R"),
+    (0x11BF0, 0x11BF9, "R"),
+    (0x11C00, 0x11C08, "R"),
+    (0x11C0A, 0x11C36, "R"),
+    (0x11C38, 0x11C45, "R"),
+    (0x11C50, 0x11C6C, "R"),
+    (0x11C70, 0x11C8F, "R"),
+    (0x11C92, 0x11CA7, "R"),
+    (0x11CA9, 0x11CB6, "R"),
+    (0x11D00, 0x11D06, "R"),
+    (0x11D08, 0x11D09, "R"),
+    (0x11D0B, 0x11D36, "R"),
+    (0x11D3A, 0x11D3A, "R"),
+    (0x11D3C, 0x11D3D, "R"),
+    (0x11D3F, 0x11D47, "R"),
+    (0x11D50, 0x11D59, "R"),
+    (0x11D60, 0x11D65, "R"),
+    (0x11D67, 0x11D68, "R"),
+    (0x11D6A, 0x11D8E, "R"),
+    (0x11D90, 0x11D91, "R"),
+    (0x11D93, 0x11D98, "R"),
+    (0x11DA0, 0x11DA9, "R"),
+    (0x11DB0, 0x11DDB, "R"),
+    (0x11DE0, 0x11DE9, "R"),
+    (0x11DF0, 0x11DF1, "R"),
+    (0x11EE0, 0x11EF8, "R"),
+    (0x11F00, 0x11F10, "R"),
+    (0x11F12, 0x11F3A, "R"),
+    (0x11F3E, 0x11F5A, "R"),
+    (0x11FB0, 0x11FB0, "R"),
+    (0x11FC0, 0x11FF1, "R"),
+    (0x11FFF, 0x12399, "R"),
+    (0x12400, 0x12543, "R"),
+    (0x12550, 0x12686, "R"),
+    (0x12F90, 0x12FF2, "R"),
+    (0x13000, 0x1467F, "U"),
+    (0x16100, 0x16139, "R"),
+    (0x16800, 0x16A38, "R"),
+    (0x16A40, 0x16A5E, "R"),
+    (0x16A60, 0x16A69, "R"),
+    (0x16A6E, 0x16ABE, "R"),
+    (0x16AC0, 0x16AC9, "R"),
+    (0x16AD0, 0x16AED, "R"),
+    (0x16AF0, 0x16AF5, "R"),
+    (0x16B00, 0x16B45, "R"),
+    (0x16B50, 0x16B59, "R"),
+    (0x16B5B, 0x16B61, "R"),
+    (0x16B63, 0x16B77, "R"),
+    (0x16B7D, 0x16B8F, "R"),
+    (0x16D40, 0x16D79, "R"),
+    (0x16E40, 0x16E9A, "R"),
+    (0x16EA0, 0x16EB8, "R"),
+    (0x16EBB, 0x16ED3, "R"),
+    (0x16F00, 0x16F4A, "R"),
+    (0x16F4F, 0x16F87, "R"),
+    (0x16F8F, 0x16F9F, "R"),
+    (0x16FE0, 0x191DF, "U"),
+    (0x1AFF0, 0x1B131, "U"),
+    (0x1B132, 0x1B132, "Tu"),
+    (0x1B133, 0x1B14F, "U"),
+    (0x1B150, 0x1B152, "Tu"),
+    (0x1B153, 0x1B154, "U"),
+    (0x1B155, 0x1B155, "Tu"),
+    (0x1B156, 0x1B163, "U"),
+    (0x1B164, 0x1B168, "Tu"),
+    (0x1B169, 0x1B2FF, "U"),
+    (0x1BC00, 0x1BC6A, "R"),
+    (0x1BC70, 0x1BC7C, "R"),
+    (0x1BC80, 0x1BC88, "R"),
+    (0x1BC90, 0x1BC99, "R"),
+    (0x1BC9C, 0x1BCA3, "R"),
+    (0x1CC00, 0x1CCFC, "R"),
+    (0x1CD00, 0x1CEB3, "R"),
+    (0x1CEBA, 0x1CEBF, "R"),
+    (0x1CEC0, 0x1CEDC, "U"),
+    (0x1CEDD, 0x1CEDF, "R"),
+    (0x1CEE0, 0x1CEF0, "U"),
+    (0x1CEF1, 0x1CEFD, "R"),
+    (0x1CEFE, 0x1CFCF, "U"),
+    (0x1D000, 0x1D1FF, "U"),
+    (0x1D200, 0x1D245, "R"),
+    (0x1D250, 0x1D281, "U"),
+    (0x1D2C0, 0x1D2D3, "R"),
+    (0x1D2E0, 0x1D37F, "U"),
+    (0x1D400, 0x1D454, "R"),
+    (0x1D456, 0x1D49C, "R"),
+    (0x1D49E, 0x1D49F, "R"),
+    (0x1D4A2, 0x1D4A2, "R"),
+    (0x1D4A5, 0x1D4A6, "R"),
+    (0x1D4A9, 0x1D4AC, "R"),
+    (0x1D4AE, 0x1D4B9, "R"),
+    (0x1D4BB, 0x1D4BB, "R"),
+    (0x1D4BD, 0x1D4C3, "R"),
+    (0x1D4C5, 0x1D505, "R"),
+    (0x1D507, 0x1D50A, "R"),
+    (0x1D50D, 0x1D514, "R"),
+    (0x1D516, 0x1D51C, "R"),
+    (0x1D51E, 0x1D539, "R"),
+    (0x1D53B, 0x1D53E, "R"),
+    (0x1D540, 0x1D544, "R"),
+    (0x1D546, 0x1D546, "R"),
+    (0x1D54A, 0x1D550, "R"),
+    (0x1D552, 0x1D6A6, "R"),
+    (0x1D6A8, 0x1D7CB, "R"),
+    (0x1D7CE, 0x1D7FF, "R"),
+    (0x1D800, 0x1DAAF, "U"),
+    (0x1DB00, 0x1DB1C, "R"),
+    (0x1DF00, 0x1DF81, "R"),
+    (0x1DF90, 0x1DF96, "R"),
+    (0x1DFCD, 0x1E006, "R"),
+    (0x1E008, 0x1E018, "R"),
+    (0x1E01B, 0x1E021, "R"),
+    (0x1E023, 0x1E024, "R"),
+    (0x1E026, 0x1E02A, "R"),
+    (0x1E030, 0x1E06D, "R"),
+    (0x1E08F, 0x1E08F, "R"),
+    (0x1E100, 0x1E12C, "R"),
+    (0x1E130, 0x1E13D, "R"),
+    (0x1E140, 0x1E149, "R"),
+    (0x1E14E, 0x1E14F, "R"),
+    (0x1E290, 0x1E2AE, "R"),
+    (0x1E2C0, 0x1E2F9, "R"),
+    (0x1E2FF, 0x1E2FF, "R"),
+    (0x1E4D0, 0x1E4F9, "R"),
+    (0x1E5D0, 0x1E5FA, "R"),
+    (0x1E5FF, 0x1E5FF, "R"),
+    (0x1E6C0, 0x1E6DE, "R"),
+    (0x1E6E0, 0x1E6F5, "R"),
+    (0x1E6FE, 0x1E6FF, "R"),
+    (0x1E7E0, 0x1E7E6, "R"),
+    (0x1E7E8, 0x1E7EB, "R"),
+    (0x1E7ED, 0x1E7EE, "R"),
+    (0x1E7F0, 0x1E7FE, "R"),
+    (0x1E800, 0x1E8C4, "R"),
+    (0x1E8C7, 0x1E8D6, "R"),
+    (0x1E900, 0x1E94B, "R"),
+    (0x1E950, 0x1E959, "R"),
+    (0x1E95E, 0x1E95F, "R"),
+    (0x1EC71, 0x1ECB4, "R"),
+    (0x1ED01, 0x1ED3D, "R"),
+    (0x1EE00, 0x1EE03, "R"),
+    (0x1EE05, 0x1EE1F, "R"),
+    (0x1EE21, 0x1EE22, "R"),
+    (0x1EE24, 0x1EE24, "R"),
+    (0x1EE27, 0x1EE27, "R"),
+    (0x1EE29, 0x1EE32, "R"),
+    (0x1EE34, 0x1EE37, "R"),
+    (0x1EE39, 0x1EE39, "R"),
+    (0x1EE3B, 0x1EE3B, "R"),
+    (0x1EE42, 0x1EE42, "R"),
+    (0x1EE47, 0x1EE47, "R"),
+    (0x1EE49, 0x1EE49, "R"),
+    (0x1EE4B, 0x1EE4B, "R"),
+    (0x1EE4D, 0x1EE4F, "R"),
+    (0x1EE51, 0x1EE52, "R"),
+    (0x1EE54, 0x1EE54, "R"),
+    (0x1EE57, 0x1EE57, "R"),
+    (0x1EE59, 0x1EE59, "R"),
+    (0x1EE5B, 0x1EE5B, "R"),
+    (0x1EE5D, 0x1EE5D, "R"),
+    (0x1EE5F, 0x1EE5F, "R"),
+    (0x1EE61, 0x1EE62, "R"),
+    (0x1EE64, 0x1EE64, "R"),
+    (0x1EE67, 0x1EE6A, "R"),
+    (0x1EE6C, 0x1EE72, "R"),
+    (0x1EE74, 0x1EE77, "R"),
+    (0x1EE79, 0x1EE7C, "R"),
+    (0x1EE7E, 0x1EE7E, "R"),
+    (0x1EE80, 0x1EE89, "R"),
+    (0x1EE8B, 0x1EE9B, "R"),
+    (0x1EEA1, 0x1EEA3, "R"),
+    (0x1EEA5, 0x1EEA9, "R"),
+    (0x1EEAB, 0x1EEBB, "R"),
+    (0x1EEF0, 0x1EEF1, "R"),
+    (0x1F000, 0x1F1FF, "U"),
+    (0x1F200, 0x1F201, "Tu"),
+    (0x1F202, 0x1F7FF, "U"),
+    (0x1F800, 0x1F80B, "R"),
+    (0x1F810, 0x1F847, "R"),
+    (0x1F850, 0x1F859, "R"),
+    (0x1F860, 0x1F887, "R"),
+    (0x1F890, 0x1F8AD, "R"),
+    (0x1F8B0, 0x1F8BB, "R"),
+    (0x1F8C0, 0x1F8C1, "R"),
+    (0x1F8D0, 0x1F8D8, "R"),
+    (0x1F900, 0x1FAFF, "U"),
+    (0x1FB00, 0x1FB92, "R"),
+    (0x1FB94, 0x1FBFA, "R"),
+    (0x20000, 0x2FFFD, "U"),
+    (0x30000, 0x3FFFD, "U"),
+    (0xE0001, 0xE0001, "R"),
+    (0xE0020, 0xE007F, "R"),
+    (0xE0100, 0xE01EF, "R"),
+    (0xF0000, 0xFFFFD, "U"),
+    (0x100000, 0x10FFFD, "U"),
+)
+
+_VO_RANGE_STARTS: tuple[int, ...] = tuple(r[0] for r in _VO_CLASS_RANGES)
+
+
+def uax50_vertical_orientation(cp: int) -> str | None:
+    """Unicode 18.0.0 の Vertical_Orientation を返す（明示行のみ。無い場合は None）。
+
+    @missing の既定値 R は使わない。焼き込み除外は R / Tr のみ。
+    """
+    i = bisect.bisect_right(_VO_RANGE_STARTS, cp) - 1
+    if i < 0:
+        return None
+    lo, hi, cl = _VO_CLASS_RANGES[i]
+    if lo <= cp <= hi:
+        return cl
+    return None
+
+
+def uax50_engine_rotates_glyph(cp: int) -> bool:
+    """表示エンジンが 90 度回転させる UAX #50 クラス（R / Tr）か。"""
+    cl = uax50_vertical_orientation(cp)
+    return cl in ("R", "Tr")
+
+def _collect_single_subst(gsub, lookup_indices: list[int]) -> dict[str, str]:
+    """LookupType 1（と Extension 内の Type 1）の mapping だけ集める。"""
+    mapping: dict[str, str] = {}
+    if not lookup_indices:
+        return mapping
+    for li in lookup_indices:
+        if li < 0 or li >= len(gsub.LookupList.Lookup):
+            continue
+        lookup = gsub.LookupList.Lookup[li]
+        if lookup.LookupType == 1:
+            for st in lookup.SubTable:
+                if hasattr(st, "mapping"):
+                    mapping.update(st.mapping)
+        elif lookup.LookupType == 7:
+            for st in lookup.SubTable:
+                if getattr(st, "ExtensionLookupType", None) != 1:
+                    continue
+                sub = st.ExtSubTable
+                if hasattr(sub, "mapping"):
+                    mapping.update(sub.mapping)
+    return mapping
+
+
+def _feature_lookups(gsub, tag: str) -> list[int]:
+    out: list[int] = []
+    if gsub is None or gsub.FeatureList is None:
+        return out
+    for fr in gsub.FeatureList.FeatureRecord:
+        if fr.FeatureTag == tag:
+            out.extend(fr.Feature.LookupListIndex)
+    return out
+
+
+def _glyph_to_vert_map(font) -> dict[str, str]:
+    """元字形名 → 縦字形名。vert 優先、vrt2 は vert に無いものだけ。"""
+    if "GSUB" not in font:
+        return {}
+    gsub = font["GSUB"].table
+    vert = _collect_single_subst(gsub, _feature_lookups(gsub, "vert"))
+    vrt2 = _collect_single_subst(gsub, _feature_lookups(gsub, "vrt2"))
+    out = dict(vert)
+    for src, dst in vrt2.items():
+        if src not in out:
+            out[src] = dst
+    return out
+
+
+def _read_sfnt_directory(data: bytes) -> tuple[list, int]:
+    """SFNT 表ディレクトリを読み、(entries, dir_end) を返す。"""
+    from fontTools.ttLib.sfnt import (
+        SFNTDirectoryEntry,
+        sfntDirectoryEntrySize,
+        sfntDirectorySize,
+    )
+
+    if len(data) < sfntDirectorySize:
+        raise RuntimeError("フォントが短すぎます")
+    sig = data[:4]
+    if sig not in (b"\x00\x01\x00\x00", b"OTTO", b"true"):
+        raise RuntimeError(f"SFNT 以外は cmap 移植非対応: {sig!r}")
+
+    num_tables = struct.unpack(">H", data[4:6])[0]
+    dir_end = sfntDirectorySize + num_tables * sfntDirectoryEntrySize
+    if len(data) < dir_end:
+        raise RuntimeError("表ディレクトリが途切れています")
+
+    entries: list = []
+    for i in range(num_tables):
+        entry = SFNTDirectoryEntry()
+        off = sfntDirectorySize + i * sfntDirectoryEntrySize
+        entry.fromString(data[off : off + sfntDirectoryEntrySize])
+        entries.append(entry)
+    return entries, dir_end
+
+
+def _write_sfnt_directory(out: bytearray, entries: list) -> None:
+    from fontTools.ttLib.sfnt import sfntDirectoryEntrySize, sfntDirectorySize
+
+    for i, entry in enumerate(entries):
+        off = sfntDirectorySize + i * sfntDirectoryEntrySize
+        out[off : off + sfntDirectoryEntrySize] = entry.toString()
+
+
+def _recalc_head_checksum_adjustment(
+    out: bytearray, entries: list, dir_end: int
+) -> None:
+    """各表の checkSum とディレクトリから head.checkSumAdjustment を付け直す。"""
+    from fontTools.ttLib.sfnt import calcChecksum
+
+    head_entry = next((e for e in entries if e.tag == "head"), None)
+    if head_entry is None:
+        raise RuntimeError("head 表がありません")
+    if head_entry.offset + 12 > len(out):
+        raise RuntimeError("head 表が途切れています")
+
+    head_off = head_entry.offset
+    out[head_off + 8 : head_off + 12] = b"\0\0\0\0"
+    # head 表自体の checkSum も CSA=0 の状態で再計算する
+    head_blob = bytes(out[head_off : head_off + head_entry.length])
+    head_entry.checkSum = calcChecksum(head_blob)
+    _write_sfnt_directory(out, entries)
+
+    directory = bytes(out[:dir_end])
+    checksum = (sum(e.checkSum for e in entries) + calcChecksum(directory)) & 0xFFFFFFFF
+    adjustment = (0xB1B0AFBA - checksum) & 0xFFFFFFFF
+    out[head_off + 8 : head_off + 12] = struct.pack(">L", adjustment)
+
+
+def _splice_cmap_into_sfnt(orig: bytes, cmap_data: bytes) -> bytes:
+    """元 SFNT の末尾へ cmap を追加し、ディレクトリと head CSA だけ更新する。
+
+    cmap 以外の表データはバイト列を変えない（head の checkSumAdjustment を除く）。
+    WOFF / WOFF2 / TTC は非対応。
+    """
+    from fontTools.ttLib.sfnt import calcChecksum
+
+    entries, dir_end = _read_sfnt_directory(orig)
+    cmap_entry = next((e for e in entries if e.tag == "cmap"), None)
+    if cmap_entry is None:
+        raise RuntimeError("cmap 表がありません")
+
+    out = bytearray(orig)
+    while len(out) % 4:
+        out.append(0)
+    new_offset = len(out)
+    out.extend(cmap_data)
+    while len(out) % 4:
+        out.append(0)
+
+    cmap_entry.offset = new_offset
+    cmap_entry.length = len(cmap_data)
+    cmap_entry.checkSum = calcChecksum(cmap_data)
+    _write_sfnt_directory(out, entries)
+    _recalc_head_checksum_adjustment(out, entries, dir_end)
+    return bytes(out)
+
+
+def _fix_line_metrics_if_needed(sfnt: bytes) -> bytes:
+    """hhea 合計が em と異なり typo 合計が em と一致するときだけ行メトリクスを直す。
+
+    hhea の ascent/descent（+4/+6 int16）と OS/2 の usWinAscent/usWinDescent
+    （+74/+76 uint16）を typo 値へ書き換え、該当表のディレクトリチェックサムと
+    head の checkSumAdjustment を付け直す。条件外は無変更。
+    """
+    from fontTools.ttLib.sfnt import calcChecksum
+
+    entries, dir_end = _read_sfnt_directory(sfnt)
+    by_tag = {e.tag: e for e in entries}
+    head_e = by_tag.get("head")
+    hhea_e = by_tag.get("hhea")
+    os2_e = by_tag.get("OS/2")
+    if head_e is None or hhea_e is None or os2_e is None:
+        return sfnt
+    if head_e.offset + 20 > len(sfnt):
+        return sfnt
+    if hhea_e.offset + 8 > len(sfnt):
+        return sfnt
+    if os2_e.offset + 78 > len(sfnt):
+        return sfnt
+
+    units_per_em = struct.unpack(">H", sfnt[head_e.offset + 18 : head_e.offset + 20])[0]
+    h_asc, h_desc = struct.unpack(">hh", sfnt[hhea_e.offset + 4 : hhea_e.offset + 8])
+    typo_asc, typo_desc = struct.unpack(
+        ">hh", sfnt[os2_e.offset + 68 : os2_e.offset + 72]
+    )
+    hhea_span = h_asc - h_desc
+    typo_span = typo_asc - typo_desc
+    if hhea_span == units_per_em or typo_span != units_per_em:
+        return sfnt
+
+    win_asc = typo_asc if typo_asc >= 0 else 0
+    win_desc = -typo_desc if typo_desc < 0 else typo_desc
+    if win_asc > 0xFFFF or win_desc > 0xFFFF:
+        return sfnt
+
+    out = bytearray(sfnt)
+    out[hhea_e.offset + 4 : hhea_e.offset + 8] = struct.pack(">hh", typo_asc, typo_desc)
+    out[os2_e.offset + 74 : os2_e.offset + 78] = struct.pack(">HH", win_asc, win_desc)
+
+    hhea_blob = bytes(out[hhea_e.offset : hhea_e.offset + hhea_e.length])
+    os2_blob = bytes(out[os2_e.offset : os2_e.offset + os2_e.length])
+    hhea_e.checkSum = calcChecksum(hhea_blob)
+    os2_e.checkSum = calcChecksum(os2_blob)
+    _write_sfnt_directory(out, entries)
+    _recalc_head_checksum_adjustment(out, entries, dir_end)
+    return bytes(out)
+
+
+def _verify_cmap_bake(
+    dst_path: Path,
+    orig_cmap: dict[int, str],
+    baked: dict[int, str],
+) -> None:
+    """再パースして、焼き込み対象は縦字形、対象外は元 cmap と同一であることを確認。"""
+    from fontTools.ttLib import TTFont
+
+    font = TTFont(str(dst_path), recalcBBoxes=False, recalcTimestamp=False)
+    try:
+        best = font.getBestCmap() or {}
+        for cp, vert_glyph in baked.items():
+            got = best.get(cp)
+            if got != vert_glyph:
+                raise RuntimeError(
+                    f"cmap 検証失敗: U+{cp:04X} -> {got!r} (expected {vert_glyph!r})"
+                )
+        for cp, glyph in orig_cmap.items():
+            if cp in baked:
+                continue
+            got = best.get(cp)
+            if got != glyph:
+                raise RuntimeError(
+                    f"cmap 不変検証失敗: U+{cp:04X} -> {got!r} (expected {glyph!r})"
+                )
+        fe_lo, fe_hi = 0xFE10, 0xFE4D
+        pua_lo, pua_hi = 0xE000, 0xF8FF
+        for cp in best:
+            if fe_lo <= cp <= fe_hi or pua_lo <= cp <= pua_hi:
+                if cp not in orig_cmap:
+                    raise RuntimeError(
+                        f"FE/PUA への追加を検出: U+{cp:04X} -> {best[cp]!r}"
+                    )
+    finally:
+        font.close()
+
+
+def build_vert_derived(src_path: Path, dst_path: Path) -> None:
+    """焼き込み派生フォントを書く。
+
+    vert / vrt2 の縦字形を元の符号位置の cmap 対応へ差し替える。
+    cmap 表だけをコンパイルして元フォントへ移植する（issue #2193）。
+    続けて条件付きで hhea / OS/2 の行メトリクスを typo 値へ直す。
+    移植・検証に失敗したら例外を投げる（全体再保存へのフォールバックはしない）。
+    """
+    from fontTools.ttLib import TTFont
+
+    orig_bytes = Path(src_path).read_bytes()
+    font = TTFont(str(src_path), recalcBBoxes=False, recalcTimestamp=False)
+    try:
+        best = font.getBestCmap() or {}
+        orig_cmap = dict(best)
+        glyph_vert = _glyph_to_vert_map(font)
+
+        baked: dict[int, str] = {}  # src_cp -> vert_glyph
+        skipped_rotation = 0
+        for src_cp, glyph in sorted(best.items()):
+            vert_glyph = glyph_vert.get(glyph)
+            if not vert_glyph or vert_glyph == glyph:
+                continue
+            if uax50_engine_rotates_glyph(src_cp):
+                skipped_rotation += 1
+                continue
+            baked[src_cp] = vert_glyph
+        if skipped_rotation:
+            _log.info(
+                "vert bake: %d substituted, %d skipped (UAX #50 R/Tr)",
+                len(baked),
+                skipped_rotation,
+            )
+
+        cmap_table = font["cmap"]
+        unicode_tables = [t for t in cmap_table.tables if t.isUnicode()]
+        if not unicode_tables:
+            raise RuntimeError("Unicode cmap がありません")
+        for src_cp, vert_glyph in baked.items():
+            for table in unicode_tables:
+                if src_cp in table.cmap:
+                    table.cmap[src_cp] = vert_glyph
+
+        cmap_data = font.getTableData("cmap")
+    finally:
+        font.close()
+
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if baked:
+            out_bytes = _splice_cmap_into_sfnt(orig_bytes, cmap_data)
+        else:
+            # 焼き込み無しでも派生ファイルは置く（呼び出し側のキャッシュ都合）
+            out_bytes = orig_bytes
+        out_bytes = _fix_line_metrics_if_needed(out_bytes)
+        dst_path.write_bytes(out_bytes)
+        _verify_cmap_bake(dst_path, orig_cmap, baked)
+    except Exception:
+        try:
+            if dst_path.is_file():
+                dst_path.unlink()
+        except OSError:
+            pass
+        raise
