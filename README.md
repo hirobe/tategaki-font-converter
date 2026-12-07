@@ -20,39 +20,21 @@ OpenType フォントの縦字形（GSUB テーブルの `vert` / `vrt2` 機能�
 
 元のフォントファイルは変更しません。同じ入力からは同じバイト列が出ます（決定的な変換です）。
 
-## インストール
-
-uv を使う場合
-
-```sh
-uv tool install git+https://github.com/hirobe/tategaki-font-converter
-```
-
-pipx を使う場合
-
-```sh
-pipx install git+https://github.com/hirobe/tategaki-font-converter
-```
-
-依存は fontTools だけです。
-
 ## 使い方
 
+インストールは要りません。clone して `uv run` で実行します。依存（fontTools）の解決は uv が行います。
+
 ```sh
-tategaki-font-converter path/to/font.otf
+git clone https://github.com/hirobe/tategaki-font-converter
+cd tategaki-font-converter
+uv run tategaki-font-converter path/to/font.otf
 ```
 
 元のフォントと同じディレクトリに `<名前>.vertbake.otf` を書きます。
 
 ```sh
-$ tategaki-font-converter SourceHanSans.otf
+$ uv run tategaki-font-converter SourceHanSans.otf
 wrote SourceHanSans.vertbake.otf
-```
-
-リポジトリを clone して、インストールせずに実行することもできます。
-
-```sh
-uv run --with fonttools python -m tategaki_font_converter path/to/font.otf
 ```
 
 Python のライブラリとして使う場合は、`tategaki_font_converter.worker.build_vert_derived(元フォントのパス, 出力先のパス)` を呼びます。
