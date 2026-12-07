@@ -8,8 +8,6 @@
 同じディレクトリに ``<stem>.vertbake.otf`` を書く。
 変換本体は ``tategaki_font_converter.worker.build_vert_derived`` を使う（決定的）。
 
-元は comicllm の ``editor/make_vert_font.py`` / ``editor/vert_font_worker.py``
-（issue #2193 / #2338）。単独のコマンドとして使えるように切り出した。
 """
 from __future__ import annotations
 

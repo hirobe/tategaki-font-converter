@@ -53,7 +53,7 @@ Python のライブラリとして使う場合は、`tategaki_font_converter.wor
 
 ## 背景
 
-漫画編集ツール comicllm の editor で、Safari（WebKit）の SVG 縦書き表示を直すために作った変換です。症状と原因、表示側の対処は technote にまとめています。
+漫画編集ツールの編集画面で、Safari（WebKit）の SVG 縦書き表示を直すために作った変換です。
 
 同じデモページを Mac Safari と Chrome で開いた実機キャプチャです。Safari では SVG の縦書きで読点が列の軸からずれ、源ノ角ゴシックでは文字間隔が広がります。
 
@@ -61,11 +61,4 @@ Python のライブラリとして使う場合は、`tategaki_font_converter.wor
 
 ![Chrome での表示（同じページが正しく描ける）](images/demo_chrome.png)
 
-- technote/001「Safari（WebKit）の SVG 縦書きでフォントと縦字形が効かない問題と対処」（comicllm リポジトリ内）
-
-元は comicllm の `editor/make_vert_font.py`（コマンドライン）と `editor/vert_font_worker.py`（変換本体）で、このリポジトリはその2ファイルを単独のコマンドとして切り出したものです。対応は次のとおりです。
-
-| このリポジトリ | comicllm |
-|---|---|
-| `tategaki_font_converter/cli.py` | `editor/make_vert_font.py` |
-| `tategaki_font_converter/worker.py` | `editor/vert_font_worker.py` |
+中身は2つのファイルです。`tategaki_font_converter/cli.py` がコマンドの入口で、`tategaki_font_converter/worker.py` が変換本体です。

@@ -1,10 +1,9 @@
-"""fontTools で vert/vrt2 から焼き込み派生フォントを作る（issue #2188 / #2338）。
+"""fontTools で vert/vrt2 から焼き込み派生フォントを作る。
 
 縦字形を元の符号位置の cmap に焼き込む。FE / PUA への追加はしない。
 cmap 表のバイト列を元フォントへ移植する（全体の再保存はしない）。
 条件を満たすときだけ hhea / OS/2 の行メトリクスを typo 値へ直す。
 ``tategaki_font_converter.cli``（コマンド ``tategaki-font-converter``）から利用する。
-元は comicllm の ``editor/vert_font_worker.py``。
 """
 from __future__ import annotations
 
@@ -1168,7 +1167,7 @@ def build_vert_derived(src_path: Path, dst_path: Path) -> None:
     """焼き込み派生フォントを書く。
 
     vert / vrt2 の縦字形を元の符号位置の cmap 対応へ差し替える。
-    cmap 表だけをコンパイルして元フォントへ移植する（issue #2193）。
+    cmap 表だけをコンパイルして元フォントへ移植する。
     続けて条件付きで hhea / OS/2 の行メトリクスを typo 値へ直す。
     移植・検証に失敗したら例外を投げる（全体再保存へのフォールバックはしない）。
     """
